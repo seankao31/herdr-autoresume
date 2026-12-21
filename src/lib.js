@@ -298,6 +298,13 @@ function paneProgram(paneId) {
   return child ? { ...child, shellPid: info.shell_pid } : null;
 }
 
+// Whether an agent's process is running in a pane. Unlike other programs, herdr reports agents as the
+// foreground process on Windows too.
+function agentRunning(paneId) {
+  const info = herdr(['pane', 'process-info', '--pane', paneId], { allowError: true }).result?.process_info;
+  return Boolean(info && (info.foreground_processes || []).some((p) => p.pid !== info.shell_pid));
+}
+
 // "14:05" for today, "2026-10-14 22:05" otherwise.
 function formatTime(iso) {
   const d = new Date(iso);
@@ -315,6 +322,7 @@ const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),
 module.exports = {
   DEFAULTS,
   KEEP_PREFIX,
+  agentRunning,
   agentsDir,
   bootId,
   commandLine,

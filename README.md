@@ -6,6 +6,7 @@ herdr brings back your layout and resumes agents into their conversations, but t
 
 - **Tells interrupted agents to continue.** Agents that were working, or waiting for approval, when herdr stopped are asked to check the current state and carry on.
 - **Lets idle agents restore their background work.** Recently active idle agents are asked to restart any servers, watchers or monitors they still need, or to reply "nothing to restore". They are told not to start new work.
+- **Retries agents that fail to resume.** If Claude Code or Codex exits with an error while herdr is resuming it, for example because Codex's background server was slow to start after a reboot, it is resumed again, up to twice.
 - **Restarts commands you keep.** Mark a pane's dev server or watcher once, and it starts again in that pane after every restart.
 - **Starts fresh when you ask.** One action stops herdr so that the next start is empty.
 

@@ -1,12 +1,14 @@
 'use strict';
 // Startup hook: runs once after herdr restores a session. Starts kept commands in their panes, then
 // prompts agent sessions from the previous run: "continue" for those that were mid-task, a check-in
-// for recently active idle ones that may have had background work.
+// for recently active idle ones that may have had background work. Also resumes agents again whose
+// resume by herdr failed.
 
 const fs = require('node:fs');
 const path = require('node:path');
 const {
   KEEP_PREFIX,
+  agentRunning,
   agentsDir,
   bootId,
   formatTime,
@@ -15,6 +17,7 @@ const {
   isProcessRunning,
   loadConfig,
   log,
+  paneProgram,
   readJson,
   readRecords,
   seedConfig,
@@ -28,6 +31,16 @@ const {
 // A check-in reply within this long after our prompt is not new activity of the session's own.
 const OWN_REPLY_MS = 10 * 60 * 1000;
 
+// The commands herdr resumes agents with, to run again when one fails.
+const RESUME_COMMANDS = {
+  claude: (id) => `claude --resume ${id}`,
+  codex: (id) => `codex resume ${id}`,
+};
+const MAX_RESUME_RETRIES = 2;
+// A resumed agent still running after this long started properly. Codex waits 10 s for its background
+// server on Windows and 30 s elsewhere before it fails.
+const RESUME_SETTLED_MS = 60 * 1000;
+
 const normDir = (p) => (p || '').replace(/[\\/]+$/, '').toLowerCase();
 
 // The session's final status in the run before this one.
@@ -36,11 +49,10 @@ function finalStatusOfPreviousRun(rec, boot) {
   return rec.prev || null; // this run already wrote to the record, so the final status moved to prev
 }
 
-function planPrompts(config, boot) {
+function planPrompts(config, boot, panes) {
   const now = Date.now();
   const retentionMs = config.recordRetentionDays * 24 * 3600 * 1000;
   // Sessions in the restored layout. Others will not be resumed, so there is no point waiting.
-  const panes = herdr(['pane', 'list'], { allowError: true }).result?.panes || [];
   const restored = new Set(panes.map((p) => p.agent_session && p.agent_session.value).filter(Boolean));
 
   const plan = [];
@@ -71,15 +83,79 @@ function markPrompted(item) {
   writeJsonAtomic(item.file, { ...latest, handledTs: item.final.ts, promptedAt: new Date().toISOString() });
 }
 
-async function sendPrompts(plan, config, deadline) {
+// The restored sessions whose resume is watched. Remember their panes now: herdr forgets a pane's
+// session when its resume fails.
+function watchedResumes(config, panes) {
+  return panes
+    .filter((p) => p.agent_session && config.agents.includes(p.agent_session.agent))
+    .map((p) => ({ ...p.agent_session, sessionId: p.agent_session.value, paneId: p.pane_id, retries: 0 }))
+    .filter((w) => RESUME_COMMANDS[w.agent] && /^[\w-]+$/.test(w.sessionId));
+}
+
+// Resume agents again whose resume by herdr failed, such as Codex when its background server starts
+// too slowly after a reboot. herdr types the resume command into the pane's shell and does not check it.
+function retryFailedResumes(watched) {
+  const panes = herdr(['pane', 'list'], { allowError: true }).result?.panes;
+  if (!panes) return; // the server did not answer
+  for (const w of watched.filter((x) => !x.settled)) {
+    const pane = panes.find((p) => p.pane_id === w.paneId);
+    if (!pane) {
+      w.settled = true; // closed
+      continue;
+    }
+    // Without an agent, a running program is the agent starting, or something else the user runs now.
+    if (pane.agent ? agentRunning(w.paneId) : paneProgram(w.paneId)) {
+      w.runningSince ??= Date.now();
+      if (Date.now() - w.runningSince > RESUME_SETTLED_MS) w.settled = true;
+      if (w.retries > 0 && pane.agent === w.agent && !pane.agent_session) {
+        // Without its session, herdr would not resume the agent after the next restart.
+        herdr(['pane', 'report-agent-session', w.paneId, '--source', w.source, '--agent', w.agent,
+          '--agent-session-id', w.sessionId, '--session-start-source', 'resume'], { allowError: true });
+      }
+      continue;
+    }
+    w.runningSince = undefined;
+    if (pane.agent) continue; // not resumed yet
+
+    // It failed if the session id is in the pane only in the resume commands, with output after the
+    // last. Agents print the id themselves when they are quit or do not find the conversation.
+    const text = String(herdr(['pane', 'read', w.paneId, '--source', 'recent-unwrapped', '--lines', '400'], { allowError: true }).raw || '');
+    const parts = text.replace(/\s+/g, '').split(w.sessionId);
+    const mentions = parts.length - 1;
+    if (mentions < w.retries + 1 || !parts[mentions]) continue; // the command has not run yet
+    const name = `${w.agent} ${w.sessionId} (${w.paneId})`;
+    if (mentions > w.retries + 1) {
+      w.settled = true;
+      log(`${name}: exited by itself, not resumed again`);
+    } else if (w.retries >= MAX_RESUME_RETRIES) {
+      w.settled = true;
+      log(`${name}: resume failed ${w.retries + 1} times, gave up`);
+    } else {
+      w.retries++;
+      herdr(['pane', 'run', w.paneId, RESUME_COMMANDS[w.agent](w.sessionId)], { allowError: true });
+      log(`${name}: resume failed, trying again (${w.retries} of ${MAX_RESUME_RETRIES})`);
+    }
+  }
+}
+
+async function sendPrompts(plan, watched, config, boot, deadline) {
+  // This hook outlives its server. After a quick restart, the new server's own hook takes over.
+  const replaced = () => bootId() !== boot && (log('herdr stopped or restarted, startup hook ended'), true);
   let pending = [...plan];
-  while (pending.length > 0 && Date.now() < deadline) {
+  while ((pending.length > 0 || watched.some((w) => !w.settled)) && Date.now() < deadline) {
+    if (replaced()) return;
+    retryFailedResumes(watched);
     const agents = herdr(['agent', 'list'], { allowError: true }).result?.agents || [];
     for (const item of [...pending]) {
       const live = agents.find((a) => a.agent_session && a.agent_session.value === item.rec.sessionId);
       if (!live || !['idle', 'done'].includes(live.agent_status)) continue; // not resumed yet, starting, or blocked
-      pending = pending.filter((p) => p !== item);
+      // herdr also lists an agent as idle before it resumes it and just after it exits.
+      if (!agentRunning(live.pane_id)) continue;
       await sleep(config.settleSeconds * 1000);
+      if (replaced()) return;
+      retryFailedResumes(watched);
+      if (!agentRunning(live.pane_id)) continue;
+      pending = pending.filter((p) => p !== item);
       const template = item.kind === 'continue' ? config.resumePrompt : config.checkinPrompt;
       const text = template.replace(/\{time\}/g, formatTime(item.final.ts));
       const args = ['agent', 'prompt', live.pane_id, text, '--wait', '--until', 'working', '--timeout', '20000'];
@@ -92,7 +168,7 @@ async function sendPrompts(plan, config, deadline) {
       const outcome = res.error ? `failed: ${res.error.code} ${res.error.message || ''}` : 'sent';
       log(`${item.rec.agent} ${item.rec.sessionId} (${live.pane_id}): ${item.kind} prompt ${outcome}`);
     }
-    if (pending.length > 0) await sleep(2000);
+    if (pending.length > 0 || watched.some((w) => !w.settled)) await sleep(2000);
   }
   for (const item of pending) {
     log(`${item.rec.agent} ${item.rec.sessionId}: not resumed within ${config.agentReadyTimeoutSec}s, ${item.kind} prompt not sent`);
@@ -168,7 +244,9 @@ async function main() {
     return;
   }
 
-  const { plan, restoredCount } = planPrompts(config, boot);
+  const restoredPanes = herdr(['pane', 'list'], { allowError: true }).result?.panes || [];
+  const watched = watchedResumes(config, restoredPanes);
+  const { plan, restoredCount } = planPrompts(config, boot, restoredPanes);
   const describe = (kind) =>
     plan.filter((p) => p.kind === kind).map((p) => `${p.rec.agent} ${p.rec.sessionId} [${p.final.status}]`).join(', ') || 'none';
   log(
@@ -176,7 +254,7 @@ async function main() {
       `continue: ${describe('continue')}; check-in: ${describe('check-in')}`
   );
   startServices(config);
-  await sendPrompts(plan, config, deadline);
+  await sendPrompts(plan, watched, config, boot, deadline);
   log('startup done');
 }
 
