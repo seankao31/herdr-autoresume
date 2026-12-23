@@ -36,6 +36,10 @@ const DEFAULTS = {
   agentReadyTimeoutSec: 300,
   // Pause between a resumed agent turning idle and sending it a prompt.
   settleSeconds: 3,
+  // What to do when a resumed Codex session shows Codex's update screen, which holds the session until
+  // answered: "update" installs the update (in one pane at a time), "skip" skips it this time. The
+  // session is resumed either way.
+  codexUpdates: 'update',
   // Records of sessions with no activity for this many days are deleted.
   recordRetentionDays: 14,
   services: [],
